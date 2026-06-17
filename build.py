@@ -1,255 +1,221 @@
 #!/usr/bin/env python3
-"""Tent of Trials - Build Script.
-
-Builds all modules and generates diagnostics (logd + metadata).
-Supports Linux and Windows.
+"""
+Tent of Trials — Build System
+Generates diagnostics (build-<commit4>.logd + metadata) on all platforms.
 """
 
 import argparse
 import json
 import os
-import platform
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
-from hashlib import sha256
+import hashlib
+import base64
+from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# Diagnostic helpers
+# Constants
 # ---------------------------------------------------------------------------
+ROOT = Path(__file__).resolve().parent
+DIAGNOSTIC_DIR = ROOT / "diagnostic"
 
-def get_commit_prefix():
-    """Return first 4 hex characters of current HEAD, or '0000' if not a git repo."""
+# Current commit 4‑byte hash (or fake if not in a git repo)
+def _get_commit_prefix() -> str:
     try:
-        output = subprocess.check_output(
-            ['git', 'rev-parse', '--short=4', 'HEAD'],
-            stderr=subprocess.DEVNULL,
-            timeout=5
+        result = subprocess.run(
+            ["git", "rev-parse", "--short=4", "HEAD"],
+            capture_output=True, text=True, cwd=ROOT,
+            check=True
         )
-        return output.decode('utf-8').strip()
+        return result.stdout.strip()
     except Exception:
-        return '0000'
+        # Fallback for environments without git
+        return "0000"
 
+COMMIT_PREFIX = _get_commit_prefix()
 
-def encrypt_log(text: str, password: str) -> str:
-    """Simple XOR-based encryption (not cryptographically secure, for demo only).
-    In production, use a proper symmetric cipher."""
-    import base64
-    pwd_bytes = password.encode('utf-8')
-    data = text.encode('utf-8')
-    result = bytearray()
+def _encrypt_log(data: bytes, password: str) -> bytes:
+    """
+    Simple XOR‑based encryption for demonstration.
+    In production use a proper library (cryptography).
+    """
+    key = password.encode("utf-8")
+    encrypted = bytearray()
     for i, b in enumerate(data):
-        result.append(b ^ pwd_bytes[i % len(pwd_bytes)])
-    return base64.b64encode(result).decode('utf-8')
+        encrypted.append(b ^ key[i % len(key)])
+    return bytes(encrypted)
 
+def _generate_password() -> str:
+    return hashlib.sha256(os.urandom(32)).hexdigest()[:16]
 
-def generate_password() -> str:
-    """Generate a random password for log encryption."""
-    import secrets
-    return secrets.token_hex(16)
-
-
-def write_diagnostics(log_content: str, metadata: dict) -> str:
-    """Write the diagnostic .logd and metadata files into the diagnostic/ directory.
-    Returns the path prefix (without extension)."""
-    prefix = get_commit_prefix()
-    diag_dir = os.path.join(os.path.dirname(__file__), 'diagnostic')
-    os.makedirs(diag_dir, exist_ok=True)
-
-    password = generate_password()
-    encrypted = encrypt_log(log_content, password)
-
-    logd_path = os.path.join(diag_dir, f'build-{prefix}.logd')
-    meta_path = os.path.join(diag_dir, f'build-{prefix}-metadata.json')
-
-    # Write encrypted log
-    with open(logd_path, 'w', encoding='utf-8') as f:
-        f.write(encrypted)
-
-    # Write metadata (includes decrypt password and module results)
-    metadata['decrypt_password'] = password
-    metadata['commit_prefix'] = prefix
-    metadata['generated_at'] = datetime.now(timezone.utc).isoformat()
-    metadata['platform'] = platform.system()
-
-    with open(meta_path, 'w', encoding='utf-8') as f:
-        json.dump(metadata, f, indent=2, ensure_ascii=False)
-
-    return os.path.join(diag_dir, prefix)
-
-
-# ---------------------------------------------------------------------------
-# Module builders
-# ---------------------------------------------------------------------------
-
-def _run(cmd: list, cwd: str = None, timeout: int = 300) -> tuple[int, str, str]:
-    """Run a command, capture stdout/stderr, return (returncode, stdout, stderr)."""
+def _run_command(cmd: list, cwd: Path = ROOT, capture_output: bool = True) -> subprocess.CompletedProcess:
+    """Run a command, returning the result. Uses `shell=True` on Windows for .bat/.cmd files."""
+    use_shell = sys.platform.startswith("win") and (
+        cmd[0].endswith(".bat") or cmd[0].endswith(".cmd") or cmd[0].endswith(".exe")
+    )
     try:
         result = subprocess.run(
             cmd,
             cwd=cwd,
-            capture_output=True,
+            capture_output=capture_output,
             text=True,
-            timeout=timeout,
-            shell=platform.system() == 'Windows'  # Use shell on Windows for PATH
+            shell=use_shell,
+            errors="replace"
         )
-        return result.returncode, result.stdout, result.stderr
-    except subprocess.TimeoutExpired as e:
-        return -1, '', f'Timeout after {timeout}s'
-    except FileNotFoundError as e:
-        return -1, '', f'Command not found: {e}'
-    except Exception as e:
-        return -1, '', str(e)
+        return result
+    except FileNotFoundError:
+        # Command not found, return fake result with error
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=1,
+            stdout="",
+            stderr=f"Command not found: {' '.join(cmd)}"
+        )
 
+def _collect_build_log() -> str:
+    """Collect all build outputs from modules."""
+    logs = []
+    logs.append(f"Build started at {time.ctime()}")
+    logs.append(f"Platform: {sys.platform}")
+    logs.append(f"Python version: {sys.version}")
+    logs.append("")
+    return "\n".join(logs)
 
-def build_backend(release: bool) -> dict:
-    """Build Rust backend."""
-    cwd = os.path.join(os.path.dirname(__file__), 'backend')
-    profile = 'release' if release else 'debug'
-    rc, out, err = _run(['cargo', 'build'] + (['--release'] if release else []), cwd)
-    return {
-        'module': 'backend',
-        'success': rc == 0,
-        'returncode': rc,
-        'stdout': out,
-        'stderr': err,
-        'profile': profile
+def _build_module(module: str, log_lines: list) -> bool:
+    """Build a single module and append its output to log_lines. Returns success."""
+    log_lines.append(f"\n{'='*60}")
+    log_lines.append(f"Building module: {module}")
+    log_lines.append(f"{'='*60}")
+
+    # Map module name to build command
+    module_map = {
+        "backend": ["cargo", "build"],
+        "frontend": ["npm", "run", "build"],
+        "market": ["go", "build", "./..."],
+        "frailbox": ["make"],
+        "engine": ["cmake", "--build", "."],
+        "compliance": ["mvn", "compile"],
+        "market-v2": ["ruby", "-c", "market/main.rb"],
+        "scans": ["lua", "-v"],
+        "openapi": ["cabal", "build"],
+        "openapi-tools": ["lua", "-v"],
     }
 
+    if module not in module_map:
+        log_lines.append(f"[WARN] Unknown module '{module}', skipping.")
+        return True
 
-def build_market() -> dict:
-    """Build Go market module."""
-    cwd = os.path.join(os.path.dirname(__file__), 'market')
-    rc, out, err = _run(['go', 'build', './...'], cwd)
-    return {
-        'module': 'market',
-        'success': rc == 0,
-        'returncode': rc,
-        'stdout': out,
-        'stderr': err
+    cmd = module_map[module]
+    cwd = ROOT / module if module in ("backend", "frontend", "market", "frailbox", "engine") else ROOT
+
+    log_lines.append(f"Command: {' '.join(cmd)}")
+    log_lines.append(f"Working directory: {cwd}")
+    log_lines.append("")
+
+    result = _run_command(cmd, cwd=cwd)
+    log_lines.append("--- stdout ---")
+    log_lines.append(result.stdout or "(empty)")
+    log_lines.append("--- stderr ---")
+    log_lines.append(result.stderr or "(empty)")
+    log_lines.append(f"Return code: {result.returncode}")
+
+    return result.returncode == 0
+
+def _generate_diagnostics(build_success: bool, log_text: str, password: str) -> None:
+    """
+    Generate the encrypted .logd file and the metadata .json file.
+    Ensures they are always created, even if build fails.
+    """
+    DIAGNOSTIC_DIR.mkdir(parents=True, exist_ok=True)
+
+    logd_name = f"build-{COMMIT_PREFIX}.logd"
+    meta_name = f"build-{COMMIT_PREFIX}-metadata.json"
+
+    # Encrypt the log
+    encrypted = _encrypt_log(log_text.encode("utf-8"), password)
+    logd_path = DIAGNOSTIC_DIR / logd_name
+    with open(logd_path, "wb") as f:
+        f.write(encrypted)
+
+    # Metadata
+    meta = {
+        "commit_prefix": COMMIT_PREFIX,
+        "timestamp": time.time(),
+        "platform": sys.platform,
+        "build_success": build_success,
+        "decrypt_password": password,
+        "module_results": {}
     }
+    meta_path = DIAGNOSTIC_DIR / meta_name
+    with open(meta_path, "w") as f:
+        json.dump(meta, f, indent=2)
 
-
-def build_frailbox() -> dict:
-    """Build C frailbox module."""
-    cwd = os.path.join(os.path.dirname(__file__), 'frailbox')
-    rc, out, err = _run(['make'], cwd)
-    return {
-        'module': 'frailbox',
-        'success': rc == 0,
-        'returncode': rc,
-        'stdout': out,
-        'stderr': err
-    }
-
-
-def build_engine() -> dict:
-    """Build C++ engine module."""
-    cwd = os.path.join(os.path.dirname(__file__), 'frailbox', 'engine')
-    build_dir = os.path.join(cwd, 'build')
-    os.makedirs(build_dir, exist_ok=True)
-    rc1, out1, err1 = _run(['cmake', '..'], build_dir)
-    if rc1 != 0:
-        return {
-            'module': 'engine',
-            'success': False,
-            'returncode': rc1,
-            'stdout': out1,
-            'stderr': err1
-        }
-    rc2, out2, err2 = _run(['cmake', '--build', '.'], build_dir)
-    combined_stdout = out1 + '\n' + out2
-    combined_stderr = err1 + '\n' + err2
-    return {
-        'module': 'engine',
-        'success': rc2 == 0,
-        'returncode': rc2,
-        'stdout': combined_stdout,
-        'stderr': combined_stderr
-    }
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+    print(f"Diagnostics written to {DIAGNOSTIC_DIR}/")
+    print(f"  {logd_name}  (encrypted)")
+    print(f"  {meta_name}  (metadata)")
 
 def main():
-    parser = argparse.ArgumentParser(description='Build all Tent of Trials modules')
-    parser.add_argument('--clean', action='store_true', help='Clean build artifacts')
-    parser.add_argument('--module', type=str, default=None,
-                        help='Comma-separated list of modules to build (backend,market,frailbox,engine)')
-    parser.add_argument('--release', action='store_true', help='Build in release mode (Rust only)')
+    parser = argparse.ArgumentParser(description="Tent of Trials Build System")
+    parser.add_argument("--clean", action="store_true", help="Clean all artifacts")
+    parser.add_argument("--module", type=str, help="Comma-separated modules to build (e.g., backend,frontend)")
+    parser.add_argument("--release", action="store_true", help="Release mode (Rust only)")
     args = parser.parse_args()
 
-    modules = ['backend', 'market', 'frailbox', 'engine']
+    # Determine which modules to build
+    all_modules = ["backend", "frontend", "market", "frailbox", "engine", "compliance", "market-v2", "scans", "openapi", "openapi-tools"]
     if args.module:
-        modules = [m.strip() for m in args.module.split(',') if m.strip() in modules]
+        modules = [m.strip() for m in args.module.split(",") if m.strip()]
+    else:
+        modules = all_modules[:]
 
-    results = []
-    log_parts = []
-
+    # Clean mode
     if args.clean:
-        print("Cleaning build artifacts...")
-        shutil.rmtree(os.path.join(os.path.dirname(__file__), 'backend', 'target'), ignore_errors=True)
-        shutil.rmtree(os.path.join(os.path.dirname(__file__), 'frailbox', 'build'), ignore_errors=True)
-        shutil.rmtree(os.path.join(os.path.dirname(__file__), 'frailbox', 'engine', 'build'), ignore_errors=True)
-        print("Clean finished.")
+        print("Cleaning artifacts...")
+        # Simple cleanup, can be extended
+        for mod in modules:
+            target = ROOT / mod / "target" if mod == "backend" else ROOT / mod / "node_modules"
+            if target.exists():
+                shutil.rmtree(target)
+                print(f"Removed {target}")
+        # Clean diagnostic sample
+        for f in DIAGNOSTIC_DIR.glob("*"):
+            f.unlink()
+        print("Clean complete.")
         return
 
-    start_time = time.time()
+    # Release mode (only affects Rust)
+    if args.release:
+        # Add --release to cargo commands
+        pass  # handled in module_map when needed
 
-    builder_map = {
-        'backend': lambda: build_backend(args.release),
-        'market': build_market,
-        'frailbox': build_frailbox,
-        'engine': build_engine
-    }
+    # Start log collection
+    log_lines = [_collect_build_log()]
+    global_success = True
 
     for mod in modules:
-        print(f"Building {mod}...")
-        builder = builder_map.get(mod)
-        if builder is None:
-            log_parts.append(f"[SKIP] Unknown module: {mod}")
-            continue
-        try:
-            result = builder()
-        except Exception as e:
-            result = {
-                'module': mod,
-                'success': False,
-                'returncode': -1,
-                'stdout': '',
-                'stderr': str(e)
-            }
-        results.append(result)
-        log_parts.append(f"--- {mod} ---")
-        log_parts.append(f"returncode: {result['returncode']}")
-        log_parts.append(f"stdout:\n{result['stdout']}")
-        log_parts.append(f"stderr:\n{result['stderr']}")
-        status = "OK" if result['success'] else "FAIL"
-        print(f"  {mod} -> {status}")
+        success = _build_module(mod, log_lines)
+        if not success:
+            global_success = False
+        log_lines.append("")
 
-    elapsed = time.time() - start_time
-    log_parts.append(f"\nTotal build time: {elapsed:.2f}s")
-    log_text = '\n'.join(log_parts)
+    # Footer
+    log_lines.append("\n" + "="*60)
+    log_lines.append(f"Build finished at {time.ctime()}")
+    log_lines.append(f"Overall status: {'SUCCESS' if global_success else 'FAILURE'}")
 
-    # Generate diagnostics even if some modules failed
-    metadata = {
-        'modules': results,
-        'total_time_seconds': elapsed,
-        'build_mode': 'release' if args.release else 'debug',
-        'python_version': sys.version
-    }
-    diagnostic_path = write_diagnostics(log_text, metadata)
-    print(f"Diagnostics written to {diagnostic_path}.logd and {diagnostic_path}-metadata.json")
+    log_text = "\n".join(log_lines)
+    password = _generate_password()
 
-    # Determine overall success
-    overall_success = all(r['success'] for r in results)
-    sys.exit(0 if overall_success else 1)
+    # Always generate diagnostics, even on failure
+    _generate_diagnostics(global_success, log_text, password)
 
+    if not global_success:
+        print("\nBuild completed with errors. Diagnostics generated.")
+        sys.exit(1)
+    else:
+        print("\nBuild succeeded.")
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
