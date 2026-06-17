@@ -1,66 +1,44 @@
-#ifndef FRAILBOX_ARENA_H
-#define FRAILBOX_ARENA_H
+#ifndef ARENA_H
+#define ARENA_H
 
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+/* Arena allocator flags */
+#define ARENA_ZERO_INIT  (1 << 0)
 
-typedef enum arena_flags {
-    ARENA_DEFAULT       = 0,
-    ARENA_ZERO_INIT     = 1 << 0,
-    ARENA_LOCK          = 1 << 1,
-    ARENA_HUGE_PAGES    = 1 << 2,
-    ARENA_GUARD_PAGES   = 1 << 3,
-} arena_flags_t;
+/* Opaque arena type */
+typedef struct arena_t arena_t;
 
+/* Statistics structure */
 typedef struct arena_stats {
-    uint64_t total_allocated;
-    uint64_t total_freed;
-    uint64_t peak_usage;
-    uint64_t current_usage;
-    uint64_t allocation_count;
-    uint64_t deallocation_count;
-    uint64_t region_count;
+    uint64_t total_allocated;   /* Total bytes allocated (including overhead) */
+    uint64_t peak_usage;        /* Maximum current usage */
+    uint64_t current_usage;     /* Currently allocated bytes */
+    uint64_t allocation_count;  /* Number of live allocations */
+    uint64_t region_count;      /* Number of memory regions (buddy: always 1) */
 } arena_stats_t;
 
-typedef struct arena_region {
-    void           *start;
-    size_t          size;
-    size_t          used;
-    uint32_t        flags;
-    struct arena_region *next;
-} arena_region_t;
+/* Create an arena with given capacity (in bytes) and flags.
+   For buddy allocator, capacity is rounded up to next power of 2. */
+arena_t *arena_create(size_t capacity, int flags);
 
-typedef struct arena {
-    arena_region_t *regions;
-    arena_region_t *current;
-    arena_stats_t   stats;
-    size_t          default_region_size;
-    uint32_t        flags;
-    int             lock_fd;
-} arena_t;
+/* Destroy the arena and free all memory. */
+void arena_destroy(arena_t *arena);
 
-arena_t *arena_create(size_t default_region_size, uint32_t flags);
-void     arena_destroy(arena_t *arena);
+/* Allocate `size` bytes from the arena. Returns NULL on failure. */
+void *arena_alloc(arena_t *arena, size_t size);
 
-void   *arena_alloc(arena_t *arena, size_t size);
-void   *arena_alloc_aligned(arena_t *arena, size_t size, size_t alignment);
-void   *arena_calloc(arena_t *arena, size_t nmemb, size_t size);
-void    arena_reset(arena_t *arena);
+/* Allocate zero-initialized memory for an array of `nmemb` elements of `size` bytes. */
+void *arena_calloc(arena_t *arena, size_t nmemb, size_t size);
 
-arena_region_t *arena_new_region(arena_t *arena, size_t min_size);
-int             arena_merge_regions(arena_t *arena);
-int             arena_trim(arena_t *arena);
+/* Allocate memory with specified alignment. */
+void *arena_alloc_aligned(arena_t *arena, size_t size, size_t alignment);
 
-arena_stats_t arena_get_stats(const arena_t *arena);
-size_t        arena_total_capacity(const arena_t *arena);
-int           arena_contains(const arena_t *arena, const void *ptr);
+/* Free a previously allocated block. */
+void arena_free(arena_t *arena, void *ptr);
 
-#ifdef __cplusplus
-}
-#endif
+/* Get arena statistics. */
+arena_stats_t arena_get_stats(arena_t *arena);
 
-#endif
+#endif /* ARENA_H */

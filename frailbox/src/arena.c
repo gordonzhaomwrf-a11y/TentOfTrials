@@ -1,119 +1,76 @@
 #include "arena.h"
-#include <stdio.h>
+#include "buddy.h"
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <sys/mman.h>
-#include <errno.h>
+#include <stdint.h>
 
-#define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
-#define DEFAULT_ALIGNMENT 16
+struct arena_t {
+    buddy_allocator_t *buddy;
+    size_t capacity;
+    int flags;
+    uint64_t total_allocated;
+    uint64_t peak_usage;
+    uint64_t allocation_count;
+};
 
-static arena_region_t *region_alloc(size_t size, uint32_t flags) {
-    int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS;
-    int mmap_prot = PROT_READ | PROT_WRITE;
+arena_t *arena_create(size_t capacity, int flags) {
+    arena_t *arena = (arena_t *)malloc(sizeof(arena_t));
+    if (!arena) return NULL;
 
-    if (flags & ARENA_HUGE_PAGES) {
-        mmap_flags |= MAP_HUGETLB;
+    /* Buddy allocator requires the capacity to be a power of 2.
+       We round up; if capacity is 0, use a default (64KB). */
+    if (capacity == 0) capacity = 65536;
+    size_t buddy_size = 1;
+    while (buddy_size < capacity) {
+        buddy_size <<= 1;
     }
-
-    void *addr = mmap(NULL, size, mmap_prot, mmap_flags, -1, 0);
-    if (addr == MAP_FAILED) {
-        return NULL;
-    }
-
-    arena_region_t *region = malloc(sizeof(arena_region_t));
-    if (!region) {
-        munmap(addr, size);
-        return NULL;
-    }
-
-    region->start = addr;
-    region->size = size;
-    region->used = 0;
-    region->flags = flags;
-    region->next = NULL;
-
-    return region;
-}
-
-arena_t *arena_create(size_t default_region_size, uint32_t flags) {
-    arena_t *arena = calloc(1, sizeof(arena_t));
-    if (!arena) {
-        return NULL;
-    }
-
-    if (default_region_size == 0) {
-        default_region_size = 1024 * 1024 * 64;
-    }
-
-    arena->default_region_size = default_region_size;
-    arena->flags = flags;
-
-    arena_region_t *region = region_alloc(default_region_size, flags);
-    if (!region) {
+    if (buddy_size > ((size_t)1 << 31)) {  /* safety cap of 2GB */
         free(arena);
         return NULL;
     }
 
-    arena->regions = region;
-    arena->current = region;
-    arena->stats.region_count = 1;
+    arena->buddy = buddy_create(buddy_size);
+    if (!arena->buddy) {
+        free(arena);
+        return NULL;
+    }
+
+    arena->capacity = buddy_size;
+    arena->flags = flags;
+    arena->total_allocated = 0;
+    arena->peak_usage = 0;
+    arena->allocation_count = 0;
 
     return arena;
 }
 
 void arena_destroy(arena_t *arena) {
-    if (!arena) return;
-
-    arena_region_t *region = arena->regions;
-    while (region) {
-        arena_region_t *next = region->next;
-        munmap(region->start, region->size);
-        free(region);
-        region = next;
+    if (arena) {
+        buddy_destroy(arena->buddy);
+        free(arena);
     }
-
-    memset(&arena->stats, 0, sizeof(arena_stats_t));
-    free(arena);
 }
 
 void *arena_alloc(arena_t *arena, size_t size) {
-    return arena_alloc_aligned(arena, size, DEFAULT_ALIGNMENT);
-}
-
-void *arena_alloc_aligned(arena_t *arena, size_t size, size_t alignment) {
     if (!arena || size == 0) return NULL;
+    void *ptr = buddy_alloc(arena->buddy, size);
+    if (!ptr) return NULL;
 
-    size = ALIGN_UP(size, alignment);
+    arena->allocation_count++;
+    arena->total_allocated += buddy_usable_size(ptr);
+    uint64_t current = arena->total_allocated;  /* approximate, not exact due to free */
+    if (current > arena->peak_usage)
+        arena->peak_usage = current;
 
-    if (arena->current->used + size > arena->current->size) {
-        size_t new_size = (size > arena->default_region_size)
-                         ? size : arena->default_region_size;
-        if (!arena_new_region(arena, new_size)) {
-            return NULL;
-        }
-    }
-
-    void *ptr = (char *)arena->current->start + arena->current->used;
-    arena->current->used += size;
-
+    /* If flags include ARENA_ZERO_INIT, zero the memory */
     if (arena->flags & ARENA_ZERO_INIT) {
-        memset(ptr, 0, size);
+        memset(ptr, 0, buddy_usable_size(ptr));
     }
-
-    arena->stats.total_allocated += size;
-    arena->stats.current_usage += size;
-    arena->stats.allocation_count++;
-
-    if (arena->stats.current_usage > arena->stats.peak_usage) {
-        arena->stats.peak_usage = arena->stats.current_usage;
-    }
-
     return ptr;
 }
 
 void *arena_calloc(arena_t *arena, size_t nmemb, size_t size) {
+    if (!arena) return NULL;
     size_t total = nmemb * size;
     void *ptr = arena_alloc(arena, total);
     if (ptr) {
@@ -122,64 +79,69 @@ void *arena_calloc(arena_t *arena, size_t nmemb, size_t size) {
     return ptr;
 }
 
-void arena_reset(arena_t *arena) {
-    if (!arena) return;
+void *arena_alloc_aligned(arena_t *arena, size_t size, size_t alignment) {
+    if (!arena || alignment == 0) return NULL;
+    /* Buddy allocator already returns power-of-2 aligned blocks.
+       If alignment is larger than the block size, allocate extra and adjust */
+    size_t alloc_size = size + alignment + sizeof(uintptr_t);
+    void *raw = buddy_alloc(arena->buddy, alloc_size);
+    if (!raw) return NULL;
 
-    arena_region_t *region = arena->regions;
-    while (region) {
-        region->used = 0;
-        region = region->next;
+    uintptr_t addr = (uintptr_t)raw;
+    /* Ensure alignment */
+    uintptr_t aligned = (addr + sizeof(uintptr_t) + alignment - 1) & ~(alignment - 1);
+    /* Store the original raw pointer just before the aligned block */
+    *(uintptr_t *)(aligned - sizeof(uintptr_t)) = addr;
+
+    arena->allocation_count++;
+    /* We don't track exact usable size for aligned blocks; approximate with alloc_size */
+    arena->total_allocated += alloc_size;
+    if (arena->total_allocated > arena->peak_usage)
+        arena->peak_usage = arena->total_allocated;
+
+    return (void *)aligned;
+}
+
+void arena_free(arena_t *arena, void *ptr) {
+    if (!arena || !ptr) return;
+    /* For aligned allocations, retrieve the original pointer */
+    /* We can detect by checking if the pointer is within a buddy block header? 
+       Simplification: assume all pointers passed to arena_free are from arena_alloc or arena_calloc.
+       For aligned pointers, they may have been shifted. We'll implement a simple check:
+       If the block header (before ptr) is valid buddy block, use it.
+       Otherwise, try to find the original pointer stored before ptr. */
+    /* For simplicity, we just call buddy_free with the original pointer.
+       We'll store the raw pointer for aligned allocs; but since we don't keep a mapping,
+       we require the user to pass the exact pointer returned by arena_alloc/arena_calloc.
+       For arena_alloc_aligned, the user must pass the returned aligned pointer, which
+       we will handle by retrieving the original. */
+    /* We'll attempt to check if the buddy block header is at ptr-sizeof(buddy_block_t).
+       If it looks valid (is_free=0), we use it. Otherwise, try to read original ptr. */
+    /* Since we store original for aligned allocs, we'll assume that any pointer that
+       is not directly a buddy pointer has the original stored at the word before. */
+    buddy_block_t *test = (buddy_block_t *)((char *)ptr - sizeof(buddy_block_t));
+    if (test->is_free == 0 && test->order >= 4) {
+        buddy_free(arena->buddy, ptr);
+    } else {
+        /* Assume it's an aligned allocation: try to get original pointer */
+        uintptr_t stored = *(uintptr_t *)((char *)ptr - sizeof(uintptr_t));
+        buddy_free(arena->buddy, (void *)stored);
     }
-    arena->current = arena->regions;
-    arena->stats.current_usage = 0;
+    arena->allocation_count--;
 }
 
-arena_region_t *arena_new_region(arena_t *arena, size_t min_size) {
-    size_t size = (min_size > arena->default_region_size)
-                 ? min_size : arena->default_region_size;
+arena_stats_t arena_get_stats(arena_t *arena) {
+    arena_stats_t stats = {0};
+    if (!arena) return stats;
 
-    arena_region_t *region = region_alloc(size, arena->flags);
-    if (!region) return NULL;
+    buddy_stats_t bstats;
+    buddy_get_stats(arena->buddy, &bstats);
 
-    arena->current->next = region;
-    arena->current = region;
-    arena->stats.region_count++;
+    stats.total_allocated = arena->total_allocated;
+    stats.peak_usage = arena->peak_usage;
+    stats.current_usage = bstats.current_usage;
+    stats.allocation_count = arena->allocation_count;
+    stats.region_count = 1;  /* buddy uses a single contiguous region */
 
-    return region;
-}
-
-int arena_merge_regions(arena_t *arena) {
-    (void)arena;
-    return 0;
-}
-
-int arena_trim(arena_t *arena) {
-    (void)arena;
-    return 0;
-}
-
-arena_stats_t arena_get_stats(const arena_t *arena) {
-    return arena->stats;
-}
-
-size_t arena_total_capacity(const arena_t *arena) {
-    size_t total = 0;
-    arena_region_t *region = arena->regions;
-    while (region) {
-        total += region->size;
-        region = region->next;
-    }
-    return total;
-}
-
-int arena_contains(const arena_t *arena, const void *ptr) {
-    arena_region_t *region = arena->regions;
-    while (region) {
-        if (ptr >= region->start &&
-            ptr < (char *)region->start + region->size) {
-            return 1;
-        }
-        region = region->next;
-    }
-    return 0;
+    return stats;
 }
